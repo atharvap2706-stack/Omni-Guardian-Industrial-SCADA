@@ -66,7 +66,7 @@ Top-10 Finalist (9th/50+) @ Canada-India Future Skills Summit 2026 | Edge-Autono
 
 ## Documentation & Quick Start
 
-* **Full Technical Specification & Summit Dossier:** View [`omni_guardian_master_dossier.pdf`](omni_guardian_master_dossier.pdf) in this repository.
+* **Full Technical Specification & Summit Dossier:** View [`Omni-Guardian Technical Architecture & Summit Dossier.pdf`](Omni-Guardian Technical Architecture & Summit Dossier.pdf) in this repository.
 * **ESP32 Firmware (`main.py`):** Flash MicroPython on ESP32 DevKit V1, ensure `ssd1306.py` is on the device, and upload `main.py`.
 * **Desktop SCADA Console (`scada.py`):**
   ```bash
