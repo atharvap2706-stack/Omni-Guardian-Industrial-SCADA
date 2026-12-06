@@ -8,7 +8,7 @@ Top-10 Finalist (9th/50+) @ Canada-India Future Skills Summit 2026 | Edge-Autono
 ![Interface](https://img.shields.io/badge/Wireless%20HMI-HTML5%20Canvas%20%7C%20Zero--Router%20AP-orange)
 ![Award](https://img.shields.io/badge/Award-Top--10%20Finalist%20(9th%2F50%2B)%20%40%20Canada--India%20Future%20Skills%20Summit%202026-brightgreen)
 
-> **Top-10 Cash Prize Winner (9th Place out of 50+ Hardware Entries — ₹5,000 Award)** at the **Canada–India Future Skills Summit 2026** (*Theme: Future of Manufacturing in India — Smart Factories & Industry 4.0 to 5.0*), jointly hosted by ITM Skills University, Humber Polytechnic (Canada), and the Canada Fund for Local Initiatives at the CIDCO Exhibition & Convention Centre, Navi Mumbai.
+> **Top-10 Prize Winner (9th Place out of 50+ Hardware Entries)** at the **Canada–India Future Skills Summit 2026** (*Theme: Future of Manufacturing in India — Smart Factories & Industry 4.0 to 5.0*), jointly hosted by ITM Skills University, Humber Polytechnic (Canada), and the Canada Fund for Local Initiatives at the CIDCO Exhibition & Convention Centre, Navi Mumbai.
 
 **Omni-Guardian** is a sub-₹1,800 edge-autonomous industrial motor protection and telemetry node built for small and medium manufacturing workshops (MSMEs). While commercial PLC-SCADA installations cost ₹2 Lakh–₹10+ Lakh per machine, Omni-Guardian delivers 4-domain real-time sensor fusion, a 3-spike noise-rejection safety state machine, an aircraft-style 3-minute circular RAM pre-failure black-box flight recorder, and simultaneous wired USB + router-free Wi-Fi SCADA dashboards.
 
