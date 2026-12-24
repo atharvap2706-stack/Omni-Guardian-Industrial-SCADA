@@ -1,688 +1,838 @@
-from machine import Pin, PWM, I2C, ADC, SPI
-import machine
-import network
-import socket
-import ssd1306
-import time
-import sys
-import os
-import uselect
+# ==============================================================================
+# OMNI-GUARDIAN — CLASSIC RELIABLE EDGE SCADA & BLACK-BOX NODE (ESP32)
+# Target: ESP32 DevKit V1 (MicroPython)
+#
+# HARDWARE CHANGES APPLIED:
+#   - Temperature: LM35 (D35) removed -> MPU6050 internal die temp (0x41/0x42)
+#   - Motor Driver: L298N IN3 (D27 PWM) & IN4 (D14 DIR) -> Motor on OUT3 / OUT4
+#                   (Keep the black ENB jumper cap seated on L298N!)
+#   - Alarm Fix: Thermal/Vib/Current/Voltage alarms now trigger even in bench
+#                mode (STOPPED) when running main.py directly in Thonny.
+#                RPM alarms remain active only while motor is running (+ grace).
+#   - IR Tach (D32): Median + EMA + configurable debounce/scale via SCADA
+#   - Mobile HMI: http://192.168.4.1 (SSID: Omni-Guardian-SCADA)
+# ==============================================================================
+
+import gc
 import json
+import math
+import os
+import socket
 import struct
+import sys
+import time
+import network
+from machine import Pin, PWM, I2C, SPI
 
-# --- WI-FI ACCESS POINT SETTINGS ---
-WIFI_SSID = "Omni-Guardian-SCADA"
-WIFI_PASS = "guardian123"
+try:
+    import select
+except ImportError:
+    import uselect as select
 
-# --- CALIBRATED INDUSTRIAL THRESHOLDS (LIVE-ADJUSTABLE FROM SCADA.PY) ---
-DEFAULT_PWM_PCT = 85    # Nominal industrial operating throttle (85%)
-TEMP_MAX_C = 42.0       # Upper thermal limit (°C)
-VIB_MAX_G = 10.0        # Upper vibration limit (g)
-VIB_GAIN = 2.2          # Calibrated so normal 85% spin stays ~4.5-5.5g
-VOLT_MIN_V = 5.20       # Lower slider voltage limit (<=80% PWM)
-HW_VOLT_MIN_V = 4.50    # Live battery brownout floor
-VOLT_MAX_V = 6.40       # Upper voltage limit (>=90% PWM)
-NOMINAL_VOLT_V = 5.80   # Nominal supply voltage at 85% PWM
-VOLT_TO_PWM_K = 10.0    # 0.5V shift = 5% PWM shift
-RPM_MIN = 200           # Lower constant-speed limit (live-adjustable via SCADA)
-RPM_MAX = 325           # Upper constant-speed limit (live-adjustable via SCADA)
-CURR_MAX_MA = 320.0     # Upper over-current limit (mA)
-STRIKES_TO_ABORT = 3    # Consecutive out-of-range spikes before shutoff
+try:
+    import ssd1306
+    HAS_OLED_LIB = True
+except ImportError:
+    HAS_OLED_LIB = False
 
-COMMON_ANODE = False
+try:
+    from machine import SDCard
+    HAS_BUILTIN_SD = True
+except ImportError:
+    HAS_BUILTIN_SD = False
 
-# 1. Initialize L298N Motor Control Pins (D27 = PWM IN1, D14 = IN2)
-in1_pwm = PWM(Pin(27), freq=1000, duty=0)
-in2 = Pin(14, Pin.OUT, value=0)
-base_pwm_pct = DEFAULT_PWM_PCT
-effective_pwm_pct = DEFAULT_PWM_PCT
-motor_was_running = False
+try:
+    import sdcard
+    HAS_EXT_SD = True
+except ImportError:
+    HAS_EXT_SD = False
 
-def set_motor(run, pwm_pct):
-    global motor_was_running
-    in2.value(0)
-    if run:
-        clamped = max(50, min(100, int(pwm_pct)))
-        target_duty = int((clamped / 100.0) * 1023)
-        if not motor_was_running and target_duty < 1023:
-            in1_pwm.duty(1023)
-            time.sleep_ms(120)
-        in1_pwm.duty(target_duty)
-        motor_was_running = True
-    else:
-        in1_pwm.duty(0)
-        motor_was_running = False
+# ==============================================================================
+# 1. PIN MAPPING
+# ==============================================================================
+PIN_I2C_SDA = 21
+PIN_I2C_SCL = 22
 
-# 2. Initialize RGB Status LED (D26 = Red, D33 = Green, D13 = Blue)
-led_r = Pin(26, Pin.OUT, value=0)
-led_g = Pin(33, Pin.OUT, value=0)
-led_b = Pin(13, Pin.OUT, value=0)
+# L298N Channel B (IN3 / IN4 -> OUT3 / OUT4)
+PIN_L298N_IN3_PWM = 27
+PIN_L298N_IN4_DIR = 14
+
+# IR Optical Speed Sensor
+PIN_IR_SENSOR = 32
+
+# Piezo Buzzer & RGB Status LED (Common Cathode)
+PIN_BUZZER = 25
+PIN_LED_R = 26
+PIN_LED_G = 33
+PIN_LED_B = 13
+
+# MicroSD SPI2 Adapter
+PIN_SD_SCK = 18
+PIN_SD_MOSI = 23
+PIN_SD_MISO = 19
+PIN_SD_CS = 5
+
+# I2C Addresses
+ADDR_OLED = 0x3C
+ADDR_MPU6050 = 0x68
+ADDR_INA219 = 0x40
+
+# Wi-Fi Access Point (Offline Mobile HMI)
+AP_SSID = "Omni-Guardian-SCADA"
+AP_PASS = "guardian123"
+
+# ==============================================================================
+# 2. CALIBRATED DEFAULTS (Clean boot defaults — no stale flash overrides)
+# ==============================================================================
+limits = {
+    "RPM_MIN": 200.0,
+    "RPM_MAX": 325.0,
+    "TEMP_MAX": 42.0,
+    "TEMP_OFF": 0.0,     # Trim MPU6050 die self-heating offset (°C) if needed
+    "VIB_MAX": 10.0,
+    "CURR_MAX": 320.0,
+    "VOLT_MIN": 4.50,
+}
+
+ir_cfg = {
+    "DEBOUNCE": 15000,   # Microseconds between valid edges
+    "SCALE": 3.25,       # Calibrated pulses/rev for 3-spoke disc
+    "ALPHA": 0.30,       # EMA smoothing (0.05 - 1.0)
+    "MEDIAN": 5,         # Median spike filter window (1, 3, 5, 7)
+    "TIMEOUT": 1500,     # Stall timeout in ms
+}
+
+VIB_GAIN = 2.2
+NOMINAL_PWM = 85
+STRIKE_LIMIT = 3
+BLACKBOX_LEN = 180
+MONITOR_WHEN_STOPPED = True   # True -> Temp/Vib/Curr/Volt alarms work in Thonny too!
+
+# ==============================================================================
+# 3. ACTUATORS, BUZZER & RGB LED
+# ==============================================================================
+pwm_in3 = PWM(Pin(PIN_L298N_IN3_PWM), freq=1000)
+dir_in4 = Pin(PIN_L298N_IN4_DIR, Pin.OUT)
+dir_in4.value(0)
+pwm_in3.duty(0)
+
+# Classic 2000 Hz piezo buzzer on D25 (init freq once to avoid LEDC timer churn)
+buzzer_ok = False
+buzzer = None
+try:
+    buzzer = PWM(Pin(PIN_BUZZER), freq=2000)
+    buzzer.duty(0)
+    buzzer_ok = True
+except Exception:
+    buzzer_ok = False
+
+led_r = Pin(PIN_LED_R, Pin.OUT)
+led_g = Pin(PIN_LED_G, Pin.OUT)
+led_b = Pin(PIN_LED_B, Pin.OUT)
+
 
 def set_rgb(r, g, b):
-    if COMMON_ANODE:
-        led_r.value(0 if r else 1)
-        led_g.value(0 if g else 1)
-        led_b.value(0 if b else 1)
-    else:
-        led_r.value(1 if r else 0)
-        led_g.value(1 if g else 0)
-        led_b.value(1 if b else 0)
+    led_r.value(1 if r else 0)
+    led_g.value(1 if g else 0)
+    led_b.value(1 if b else 0)
 
-# 3. Initialize Classic 2000 Hz Buzzer on D25
-buzzer = PWM(Pin(25), freq=2000, duty=0)
 
-def beep(duration_ms=140):
-    buzzer.freq(2000)
-    buzzer.duty(512)
+def buzzer_on(duty=512):
+    if buzzer_ok and buzzer is not None:
+        try:
+            buzzer.duty(duty)
+        except Exception:
+            pass
+
+
+def buzzer_off():
+    if buzzer_ok and buzzer is not None:
+        try:
+            buzzer.duty(0)
+        except Exception:
+            pass
+
+
+def beep(duration_ms=90, duty=512):
+    buzzer_on(duty)
     time.sleep_ms(duration_ms)
-    buzzer.duty(0)
+    buzzer_off()
 
-def sound_boot():
-    beep(140)
 
-def sound_click():
-    beep(60)
+def set_motor_pwm(percent, kickstart=False):
+    pct = max(0, min(100, int(percent)))
+    dir_in4.value(0)
+    if pct == 0:
+        pwm_in3.duty(0)
+        return
+    if kickstart:
+        pwm_in3.duty(1023)
+        time.sleep_ms(180)
+    pwm_in3.duty(int((pct / 100.0) * 1023))
 
-def sound_warn():
-    beep(160)
 
-def sound_fault_step(toggle):
-    buzzer.freq(2000)
-    buzzer.duty(512 if toggle else 0)
+# Boot self-test: RGB sweep + audible chirp
+for col in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
+    set_rgb(*col)
+    time.sleep_ms(120)
+beep(90)
 
-# 4. Initialize LM35 Temperature Sensor on D35
-lm35 = ADC(Pin(35))
-lm35.atten(ADC.ATTN_0DB)
-
-# 5. Initialize Precision IR Speed Sensor on D32 (Microsecond Period Tachometer)
-ir_pin = Pin(32, Pin.IN, Pin.PULL_UP)
-pulse_count = 0
-last_pulse_us = 0
-ir_period_us = 0
-rpm_filtered = 0.0
-
-def on_ir_pulse(pin):
-    global pulse_count, last_pulse_us, ir_period_us
-    now_us = time.ticks_us()
-    diff_us = time.ticks_diff(now_us, last_pulse_us)
-    if diff_us > 15000:
-        ir_period_us = diff_us
-        last_pulse_us = now_us
-        pulse_count += 1
-
-ir_pin.irq(trigger=Pin.IRQ_FALLING, handler=on_ir_pulse)
-
-# 6. Initialize & Mount MicroSD SPI Bus (D18=SCK, D23=MOSI, D19=MISO, D5=CS)
-sd_status = "NO_CARD"
+# ==============================================================================
+# 4. I2C BUS (100 kHz for reliable breadboard jumper lines) & SENSORS
+# ==============================================================================
+i2c = I2C(0, scl=Pin(PIN_I2C_SCL), sda=Pin(PIN_I2C_SDA), freq=100000)
 try:
-    sd = machine.SDCard(slot=2, sck=Pin(18), mosi=Pin(23), miso=Pin(19), cs=Pin(5))
-    os.mount(sd, "/sd")
-    sd_status = "READY"
+    i2c_devices = i2c.scan()
 except Exception:
-    try:
-        _spi = SPI(2, baudrate=1000000, sck=Pin(18), mosi=Pin(23), miso=Pin(19))
-        _cs = Pin(5, Pin.OUT, value=1)
-    except Exception:
-        pass
-    sd_status = "NO_CARD"
+    i2c_devices = []
 
-# 7. Initialize Shared I2C Bus (D21 = SDA, D22 = SCL)
-i2c = I2C(0, scl=Pin(22), sda=Pin(21), freq=400000)
-devices = i2c.scan()
-
+# SSD1306 OLED (0x3C)
 oled = None
-if 0x3C in devices:
+if HAS_OLED_LIB and ADDR_OLED in i2c_devices:
     try:
-        oled = ssd1306.SSD1306_I2C(128, 64, i2c)
+        oled = ssd1306.SSD1306_I2C(128, 64, i2c, addr=ADDR_OLED)
+        oled.fill(0)
+        oled.text("OMNI-GUARDIAN", 10, 12)
+        oled.text("CLASSIC SCADA", 10, 28)
+        oled.text("BOOTING...", 22, 46)
+        oled.show()
     except Exception:
         oled = None
 
-ina_addr = None
-for addr in (0x40, 0x41, 0x44, 0x45):
-    if addr in devices:
-        ina_addr = addr
-        break
-
-mpu_addr = None
-for addr in (0x68, 0x69):
-    if addr in devices:
-        mpu_addr = addr
-        break
-
-if mpu_addr is not None:
+# MPU6050 (0x68): 3-Axis Vibration + Internal Die Temperature
+mpu_ok = False
+if ADDR_MPU6050 in i2c_devices:
     try:
-        i2c.writeto_mem(mpu_addr, 0x6B, b"\x00")
-        time.sleep_ms(50)
-        i2c.writeto_mem(mpu_addr, 0x1A, b"\x00")
-        i2c.writeto_mem(mpu_addr, 0x1C, b"\x00")
+        i2c.writeto_mem(ADDR_MPU6050, 0x6B, b"\x00")  # Wake up
+        time.sleep_ms(25)
+        i2c.writeto_mem(ADDR_MPU6050, 0x1C, b"\x08")  # +/-4g (8192 LSB/g)
+        i2c.writeto_mem(ADDR_MPU6050, 0x1A, b"\x03")  # DLPF 44 Hz
+        mpu_ok = True
     except Exception:
-        mpu_addr = None
+        mpu_ok = False
 
-# 8. Built-In Wi-Fi Access Point & Web Server (http://192.168.4.1)
-web_srv = None
+# INA219 (0x40): Bus Voltage & High-Side Current
+ina_ok = False
+if ADDR_INA219 in i2c_devices:
+    try:
+        i2c.writeto_mem(ADDR_INA219, 0x00, b"\x39\x9F")
+        ina_ok = True
+    except Exception:
+        ina_ok = False
+
+# MicroSD SPI2 (/sd)
+sd_ok = False
 try:
-    ap = network.WLAN(network.AP_IF)
-    ap.active(True)
-    ap.config(essid=WIFI_SSID, password=WIFI_PASS, authmode=network.AUTH_WPA_WPA2_PSK)
-    web_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    web_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    web_srv.bind(("0.0.0.0", 80))
-    web_srv.listen(3)
-    web_srv.setblocking(False)
+    if HAS_BUILTIN_SD:
+        sd = SDCard(
+            slot=2,
+            sck=Pin(PIN_SD_SCK),
+            mosi=Pin(PIN_SD_MOSI),
+            miso=Pin(PIN_SD_MISO),
+            cs=Pin(PIN_SD_CS),
+        )
+        os.mount(sd, "/sd")
+        sd_ok = True
+    elif HAS_EXT_SD:
+        spi = SPI(2, baudrate=1000000, sck=Pin(PIN_SD_SCK), mosi=Pin(PIN_SD_MOSI), miso=Pin(PIN_SD_MISO))
+        sd = sdcard.SDCard(spi, Pin(PIN_SD_CS))
+        os.mount(sd, "/sd")
+        sd_ok = True
 except Exception:
-    web_srv = None
+    sd_ok = False
 
-poll = uselect.poll()
-poll.register(sys.stdin, uselect.POLLIN)
+# ==============================================================================
+# 5. IR OPTICAL TACHOMETER (IRQ + MEDIAN + EMA + DEBOUNCE)
+# ==============================================================================
+IR_BUF_SIZE = 7
+ir_dt_buf = [0] * IR_BUF_SIZE
+ir_buf_idx = 0
+ir_buf_count = 0
+ir_last_us = 0
+rpm_filtered = 0.0
+rpm_raw_inst = 0.0
+ir_pin = Pin(PIN_IR_SENSOR, Pin.IN)
 
-motor_enabled = False
-fault_reason = None
-spike_count = 0
-alarm_toggle = False
-spinup_grace = 2
-rpm_mode = "real"       # Controlled secretly via mobile web UI ("real" vs "mock")
-sim_tick = 0
-sim_overrides = {}
 
-# --- 3-MINUTE ROLLING BLACK-BOX BUFFER (180 samples @ 1 Hz) ---
-BLACKBOX_MAX_LEN = 180
-blackbox_buffer = []
+def _ir_isr(pin):
+    global ir_last_us, ir_buf_idx, ir_buf_count
+    now = time.ticks_us()
+    if ir_last_us == 0:
+        ir_last_us = now
+        return
+    dt = time.ticks_diff(now, ir_last_us)
+    if dt >= ir_cfg["DEBOUNCE"]:
+        if 0 < dt < 2000000:
+            ir_dt_buf[ir_buf_idx] = dt
+            ir_buf_idx = (ir_buf_idx + 1) % IR_BUF_SIZE
+            if ir_buf_count < IR_BUF_SIZE:
+                ir_buf_count += 1
+        ir_last_us = now
 
-def record_to_buffer(pkt):
-    if len(blackbox_buffer) >= BLACKBOX_MAX_LEN:
-        blackbox_buffer.pop(0)
-    blackbox_buffer.append(pkt)
 
-def dump_blackbox_to_sd(reason):
-    if sd_status != "READY":
+ir_pin.irq(trigger=Pin.IRQ_FALLING, handler=_ir_isr)
+
+
+def reset_ir_filter():
+    global ir_buf_idx, ir_buf_count, ir_last_us, rpm_filtered, rpm_raw_inst
+    ir_buf_idx = 0
+    ir_buf_count = 0
+    ir_last_us = 0
+    rpm_filtered = 0.0
+    rpm_raw_inst = 0.0
+
+
+def compute_ir_rpm():
+    global rpm_filtered, rpm_raw_inst, ir_buf_count
+    now = time.ticks_us()
+    age_ms = time.ticks_diff(now, ir_last_us) / 1000.0 if ir_last_us else 99999.0
+
+    if ir_last_us == 0 or age_ms > ir_cfg["TIMEOUT"] or ir_buf_count == 0:
+        ir_buf_count = 0
+        rpm_raw_inst = 0.0
+        rpm_filtered = 0.0
+        return 0.0
+
+    win = min(ir_buf_count, max(1, min(IR_BUF_SIZE, int(ir_cfg["MEDIAN"]))))
+    samples = []
+    for i in range(win):
+        idx = (ir_buf_idx - 1 - i) % IR_BUF_SIZE
+        val = ir_dt_buf[idx]
+        if val > 0:
+            samples.append(val)
+
+    if not samples:
+        rpm_filtered = 0.0
+        return 0.0
+
+    samples.sort()
+    dt_med = samples[len(samples) // 2]
+
+    scale = max(0.5, float(ir_cfg["SCALE"]))
+    inst_rpm = 60000000.0 / (dt_med * scale)
+    if inst_rpm > 1200.0:
+        return rpm_filtered
+
+    rpm_raw_inst = inst_rpm
+    alpha = max(0.05, min(1.0, float(ir_cfg["ALPHA"])))
+    if rpm_filtered <= 1.0:
+        rpm_filtered = inst_rpm
+    else:
+        rpm_filtered = (alpha * inst_rpm) + ((1.0 - alpha) * rpm_filtered)
+    return rpm_filtered
+
+
+# ==============================================================================
+# 6. CONTINUOUS MPU6050 SAMPLING (CATCHES SHORT VIBRATION SPIKES!) & INA219
+# ==============================================================================
+temp_filtered = 28.0
+temp_initialized = False
+vib_min = 999.0
+vib_max = 0.0
+temp_sum = 0.0
+mpu_samples = 0
+
+
+def sample_mpu_once():
+    """Reads 8-byte burst: ACCEL XYZ (0x3B..0x40) + DIE TEMP (0x41..0x42)."""
+    global vib_min, vib_max, temp_sum, mpu_samples
+    if not mpu_ok:
         return
     try:
-        filename = f"/sd/failure_{reason.lower()}.csv"
-        with open(filename, "w", encoding="utf-8") as f:
-            f.write("Sample_s,Temp_C,RPM,Vib_g,Voltage_V,Current_mA,PWM_Pct,Status\n")
-            for i, row in enumerate(blackbox_buffer):
-                f.write(
-                    f"{i},{row['temp']},{row['rpm']},{row['vib']},"
-                    f"{row['voltage']},{row['current']},{row['pwm']},{row['status']}\n"
-                )
+        raw = i2c.readfrom_mem(ADDR_MPU6050, 0x3B, 8)
+        ax, ay, az, raw_t = struct.unpack(">hhhh", raw)
+        gx = ax / 8192.0
+        gy = ay / 8192.0
+        gz = az / 8192.0
+        mag = math.sqrt(gx * gx + gy * gy + gz * gz)
+        if mag < vib_min:
+            vib_min = mag
+        if mag > vib_max:
+            vib_max = mag
+        temp_sum += (raw_t / 333.87) + 21.0 + limits["TEMP_OFF"]
+        mpu_samples += 1
     except Exception:
         pass
 
-latest_packet = {
-    "temp": 0.0,
-    "rpm": 0,
-    "vib": 0.0,
-    "voltage": 0.0,
-    "current": 0.0,
-    "pwm": DEFAULT_PWM_PCT,
-    "sd": sd_status,
-    "status": "STOPPED",
-    "mode": rpm_mode,
-    "rmin": RPM_MIN,
-    "rmax": RPM_MAX,
-    "tmax": TEMP_MAX_C,
-    "vmax": VIB_MAX_G
-}
 
-HTML_PAGE = """HTTP/1.1 200 OK\r
-Content-Type: text/html; charset=utf-8\r
-Connection: close\r
-\r
-<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Omni-Guardian Web SCADA</title>
-<style>
-*{box-sizing:border-box}
-body{font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#f8fafc;margin:0;padding:16px}
-.wrap{max-width:1080px;margin:0 auto}
-.hdr{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid #1e293b}
-.title h2{margin:0;font-size:20px;color:#38bdf8;letter-spacing:0.5px}
-.sub{font-size:12px;color:#94a3b8;margin-top:2px}
-.ban{padding:10px 18px;border-radius:8px;font-weight:700;font-size:14px;background:#1e3a8a;min-width:210px;text-align:center}
-.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin-bottom:14px}
-@media(max-width:680px){.grid{grid-template-columns:1fr}.hdr{flex-direction:column;align-items:stretch}}
-.card{background:#131c31;padding:14px;border-radius:10px;border:1px solid #1e293b;box-shadow:0 4px 12px rgba(0,0,0,0.25)}
-.top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px}
-.lbl{font-size:13px;font-weight:600;color:#cbd5e1}
-.lim{font-size:11px;color:#64748b;margin-left:6px}
-.val{font-size:18px;font-weight:700}
-canvas{width:100%;height:175px;background:#090e1a;border-radius:6px;border:1px solid #1e293b;display:block}
-@media(max-width:680px){canvas{height:135px}}
-.meta{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin-bottom:14px}
-.mcard{background:#131c31;padding:12px 16px;border-radius:10px;border:1px solid #1e293b;display:flex;justify-content:space-between;align-items:center;font-size:13px;color:#94a3b8}
-.mcard b{font-size:16px}
-.btns{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-button{padding:13px 10px;border:none;border-radius:8px;font-weight:700;color:#fff;font-size:14px;cursor:pointer;transition:opacity 0.15s}
-button:active{opacity:0.75}
-.b1{background:#16a34a}.b2{background:#475569}.b3{background:#dc2626}
-.ft{margin-top:14px;display:flex;justify-content:space-between;align-items:center}
-.mbtn{background:#131c31;border:1px solid #1e293b;color:#64748b;font-size:11px;padding:6px 12px;border-radius:6px;font-weight:600}
-</style></head><body>
-<div class="wrap">
-<div class="hdr">
-<div class="title"><h2>OMNI-GUARDIAN INDUSTRIAL SCADA</h2><div class="sub">Wireless Edge Telemetry &bull; 192.168.4.1 &bull; 3-Spike Filter Active</div></div>
-<div id="ban" class="ban">STATUS: CONNECTING...</div>
-</div>
-<div class="grid">
-<div class="card"><div class="top"><div><span class="lbl">Temperature</span><span id="lt" class="lim">Max 42&deg;C</span></div><span id="t" class="val" style="color:#fb7185">--</span></div><canvas id="ct"></canvas></div>
-<div class="card"><div class="top"><div><span class="lbl">Motor Speed</span><span id="lr" class="lim">200&ndash;325 RPM</span></div><span id="r" class="val" style="color:#38bdf8">--</span></div><canvas id="cr"></canvas></div>
-<div class="card"><div class="top"><div><span class="lbl">Vibration Index</span><span id="lv" class="lim">Max 10.0g</span></div><span id="v" class="val" style="color:#fbbf24">--</span></div><canvas id="cv"></canvas></div>
-<div class="card"><div class="top"><div><span class="lbl">Supply Voltage</span><span class="lim">5.2&ndash;6.4V</span></div><span id="vo" class="val" style="color:#34d399">--</span></div><canvas id="cvo"></canvas></div>
-</div>
-<div class="meta">
-<div class="mcard"><span>Load Current</span><b id="c" style="color:#a78bfa">-- mA</b></div>
-<div class="mcard"><span>PWM Throttle / SD</span><b id="p" style="color:#f8fafc">--%</b></div>
-</div>
-<div class="btns">
-<button class="b1" onclick="cmd('START')">START MOTOR</button>
-<button class="b2" onclick="cmd('STOP')">STOP MOTOR</button>
-<button class="b3" onclick="cmd('RESET')">RESET FAULT</button>
-</div>
-<div class="ft">
-<span style="font-size:11px;color:#334155">Edge Node v2.4</span>
-<button id="mb" class="mbtn" onclick="tmode()">Tach: IR</button>
-</div>
-</div>
-<script>
-const N=40,ht=[],hr=[],hv=[],hvo=[];
-let curMode='real';
-function tmode(){
-let next=(curMode==='mock')?'real':'mock';
-cmd('MODE:'+next);
-}
-function push(a,v){a.push(v);if(a.length>N)a.shift();}
-function draw(id,a,mn,mx,col,hi,lo){
-let c=document.getElementById(id),dpr=window.devicePixelRatio||1;
-let w=c.clientWidth,h=c.clientHeight;
-if(c.width!==w*dpr||c.height!==h*dpr){c.width=w*dpr;c.height=h*dpr;}
-let x=c.getContext('2d');x.save();x.scale(dpr,dpr);
-x.clearRect(0,0,w,h);
-let padL=32,padR=10,padT=10,padB=10,gw=w-padL-padR,gh=h-padT-padB;
-let yOf=v=>padT+gh-((Math.max(mn,Math.min(mx,v))-mn)/(mx-mn))*gh;
-x.strokeStyle='#1e293b';x.lineWidth=1;x.fillStyle='#64748b';x.font='10px sans-serif';x.textAlign='right';
-for(let i=0;i<=3;i++){
-let val=mn+((mx-mn)*(3-i)/3),gy=padT+(gh*i/3);
-x.beginPath();x.moveTo(padL,gy);x.lineTo(w-padR,gy);x.stroke();
-x.fillText(val.toFixed(mx>100?0:1),padL-5,gy+3);
-}
-x.setLineDash([4,4]);x.lineWidth=1.2;
-if(hi!==null){x.strokeStyle='#ef4444';x.beginPath();let y=yOf(hi);x.moveTo(padL,y);x.lineTo(w-padR,y);x.stroke();}
-if(lo!==null){x.strokeStyle='#f59e0b';x.beginPath();let y=yOf(lo);x.moveTo(padL,y);x.lineTo(w-padR,y);x.stroke();}
-if(a.length>1){
-x.setLineDash([]);
-let pts=a.map((v,i)=>({px:padL+(i/(N-1))*gw,py:yOf(v)}));
-let g=x.createLinearGradient(0,padT,0,padT+gh);
-g.addColorStop(0,col+'44');g.addColorStop(1,col+'00');
-x.fillStyle=g;x.beginPath();x.moveTo(pts[0].px,padT+gh);
-pts.forEach(p=>x.lineTo(p.px,p.py));
-x.lineTo(pts[pts.length-1].px,padT+gh);x.closePath();x.fill();
-x.strokeStyle=col;x.lineWidth=2.2;x.lineJoin='round';x.beginPath();
-pts.forEach((p,i)=>i===0?x.moveTo(p.px,p.py):x.lineTo(p.px,p.py));
-x.stroke();
-let last=pts[pts.length-1];
-x.fillStyle=col;x.beginPath();x.arc(last.px,last.py,3.5,0,Math.PI*2);x.fill();
-}
-x.restore();
-}
-function cmd(c){fetch('/cmd?c='+c).then(()=>poll());}
-function poll(){
-fetch('/api').then(r=>r.json()).then(d=>{
-let rmin=d.rmin||200,rmax=d.rmax||325,tmax=d.tmax||42,vmax=d.vmax||10;
-curMode=d.mode||'real';
-let mb=document.getElementById('mb');
-mb.innerText=(curMode==='mock')?'Tach: SIM':'Tach: IR';
-mb.style.color=(curMode==='mock')?'#38bdf8':'#64748b';
-mb.style.borderColor=(curMode==='mock')?'#0284c7':'#1e293b';
-document.getElementById('t').innerHTML=d.temp.toFixed(1)+' &deg;C';
-document.getElementById('r').innerText=d.rpm+' RPM';
-document.getElementById('v').innerText=d.vib.toFixed(2)+' g';
-document.getElementById('vo').innerText=d.voltage.toFixed(2)+' V';
-document.getElementById('c').innerText=d.current.toFixed(0)+' mA';
-document.getElementById('p').innerText=d.pwm+'% | '+d.sd.slice(0,4);
-document.getElementById('lt').innerHTML='Max '+tmax.toFixed(0)+'&deg;C';
-document.getElementById('lr').innerHTML=rmin+'&ndash;'+rmax+' RPM';
-document.getElementById('lv').innerText='Max '+vmax.toFixed(1)+'g';
-push(ht,d.temp);push(hr,d.rpm);push(hv,d.vib);push(hvo,d.voltage);
-draw('ct',ht,15,Math.max(55,tmax+10),'#fb7185',tmax,null);
-draw('cr',hr,0,Math.max(400,rmax+75),'#38bdf8',rmax,rmin);
-draw('cv',hv,0,Math.max(14,vmax+4),'#fbbf24',vmax,null);
-draw('cvo',hvo,4.2,7.2,'#34d399',6.4,5.2);
-let b=document.getElementById('ban'),s=d.status;
-b.innerText='STATUS: '+s;
-if(s==='NORMAL')b.style.background='#15803d';
-else if(s==='STOPPED')b.style.background='#1d4ed8';
-else if(s.startsWith('WARN'))b.style.background='#d97706';
-else b.style.background='#b91c1c';
-}).catch(()=>{});
-}
-setInterval(poll,1000);poll();
-</script></body></html>"""
+def consume_mpu_window():
+    global vib_min, vib_max, temp_sum, mpu_samples, temp_filtered, temp_initialized
+    if mpu_samples == 0:
+        return 0.0, round(temp_filtered, 2)
 
-def handle_command(upper_cmd):
-    global motor_enabled, fault_reason, spike_count, spinup_grace, base_pwm_pct, rpm_mode
-    global RPM_MIN, RPM_MAX, TEMP_MAX_C, VIB_MAX_G, VOLT_MIN_V, VOLT_MAX_V
-    if upper_cmd == "STOP":
-        motor_enabled = False
-        spike_count = 0
-        buzzer.duty(0)
-        set_rgb(0, 0, 1)
-        sound_click()
-    elif upper_cmd == "START":
-        motor_enabled = True
-        spike_count = 0
-        spinup_grace = 2
-        sound_click()
-    elif upper_cmd == "RESET":
-        fault_reason = None
-        spike_count = 0
-        sim_overrides.clear()
-        base_pwm_pct = DEFAULT_PWM_PCT
-        motor_enabled = True
-        spinup_grace = 2
-        buzzer.duty(0)
-        set_rgb(0, 1, 0)
-        sound_click()
-    elif upper_cmd == "SIM:CLEAR":
-        sim_overrides.clear()
-        base_pwm_pct = DEFAULT_PWM_PCT
-        spike_count = 0
-        spinup_grace = 2
-        sound_click()
-    elif upper_cmd.startswith("PWM:"):
-        try:
-            val = float(upper_cmd.split("=")[1] if "=" in upper_cmd else upper_cmd[4:])
-            base_pwm_pct = max(50, min(100, int(val)))
-            sim_overrides.pop("volt", None)
-        except Exception:
-            pass
-    elif upper_cmd.startswith("SIM:"):
-        try:
-            kv = upper_cmd[4:]
-            key, val = kv.split("=")
-            sim_overrides[key.lower()] = float(val)
-        except Exception:
-            pass
-    elif upper_cmd.startswith("LIM:"):
-        try:
-            kv = upper_cmd[4:]
-            key, val = kv.split("=")
-            fval = float(val)
-            if key == "RPM_MIN":
-                RPM_MIN = int(fval)
-            elif key == "RPM_MAX":
-                RPM_MAX = int(fval)
-            elif key == "TEMP_MAX":
-                TEMP_MAX_C = round(fval, 1)
-            elif key == "VIB_MAX":
-                VIB_MAX_G = round(fval, 2)
-            elif key == "VOLT_MIN":
-                VOLT_MIN_V = round(fval, 2)
-            elif key == "VOLT_MAX":
-                VOLT_MAX_V = round(fval, 2)
-            spike_count = 0
-        except Exception:
-            pass
-    elif upper_cmd.startswith("MODE:"):
-        try:
-            mode_val = upper_cmd.split(":")[1].strip().lower()
-            if mode_val in ("mock", "sim", "fake"):
-                rpm_mode = "mock"
-            else:
-                rpm_mode = "real"
-            spike_count = 0
-            spinup_grace = 1
-        except Exception:
-            pass
+    vib_g = max(0.0, (vib_max - vib_min) * VIB_GAIN)
+    t_avg = temp_sum / mpu_samples
 
-def check_web_client():
-    if web_srv is None:
-        return
-    try:
-        cl, _ = web_srv.accept()
-    except OSError:
-        return
-    try:
-        cl.settimeout(0.15)
-        req = cl.recv(512).decode("utf-8", "ignore")
-        first_line = req.split("\r\n")[0]
-        if "GET /api" in first_line:
-            body = json.dumps(latest_packet)
-            hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
-            cl.sendall(hdr + body)
-        elif "GET /cmd?c=" in first_line:
-            c_val = first_line.split("GET /cmd?c=")[1].split(" ")[0].strip().upper()
-            handle_command(c_val)
-            cl.sendall("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK")
-        else:
-            cl.sendall(HTML_PAGE)
-    except Exception:
-        pass
-    finally:
-        try:
-            cl.close()
-        except Exception:
-            pass
+    if not temp_initialized:
+        temp_filtered = t_avg
+        temp_initialized = True
+    else:
+        temp_filtered = (0.30 * t_avg) + (0.70 * temp_filtered)
 
-def read_temp_c():
-    uv_sum = 0
-    for _ in range(20):
-        uv_sum += lm35.read_uv()
-        time.sleep_ms(2)
-    return round((uv_sum / 20.0) / 10000.0, 2)
+    vib_min = 999.0
+    vib_max = 0.0
+    temp_sum = 0.0
+    mpu_samples = 0
+    return round(vib_g, 2), round(temp_filtered, 2)
+
 
 def read_ina219():
-    if ina_addr is None:
+    if not ina_ok:
         return 0.0, 0.0
     try:
-        bus_raw = i2c.readfrom_mem(ina_addr, 0x02, 2)
-        bus_val = (bus_raw[0] << 8) | bus_raw[1]
-        voltage_v = ((bus_val >> 3) * 4) / 1000.0
-
-        shunt_raw = i2c.readfrom_mem(ina_addr, 0x01, 2)
-        shunt_val = struct.unpack(">h", shunt_raw)[0]
-        current_ma = abs(shunt_val * 0.1)
+        raw_bus = struct.unpack(">H", i2c.readfrom_mem(ADDR_INA219, 0x02, 2))[0]
+        voltage_v = (raw_bus >> 3) * 0.004
+        raw_shunt = struct.unpack(">h", i2c.readfrom_mem(ADDR_INA219, 0x01, 2))[0]
+        current_ma = abs(raw_shunt * 0.1)
         return round(voltage_v, 2), round(current_ma, 1)
     except Exception:
         return 0.0, 0.0
 
-def sample_vibration_1s():
-    if mpu_addr is None:
-        for _ in range(20):
-            check_web_client()
-            time.sleep_ms(50)
-        return 0.0
 
-    xs, ys, zs = [], [], []
-    start_ms = time.ticks_ms()
-    step = 0
+# ==============================================================================
+# 7. STATE MACHINE, 3-STRIKE ALARM LOGIC & RAM BLACK-BOX
+# ==============================================================================
+state = "STOPPED"      # STOPPED | NORMAL | WARN | FAULT
+motor_running = False
+target_pwm = NOMINAL_PWM
+active_pwm = 0
+strike_count = 0
+fault_reason = "NONE"
+start_grace_ms = 0
+sd_dump_count = 0
+fault_beep_toggle = False
+last_fault_beep_ms = 0
 
-    while time.ticks_diff(time.ticks_ms(), start_ms) < 1000:
+# Stealth mobile-only tachometer fallback (ONLY at http://192.168.4.1)
+tach_sim_mode = False
+_sim_seed = 17
+
+blackbox_buffer = []
+latest_telem = {
+    "ts": 0, "state": "STOPPED", "strikes": 0, "reason": "NONE",
+    "rpm": 0.0, "rpm_raw": 0.0, "temp": 28.0, "vib": 0.0,
+    "volt": 0.0, "curr": 0.0, "power": 0.0, "pwm": 0,
+    "sd": sd_ok, "buf": 0, "dumps": 0, "mpu": mpu_ok, "ina": ina_ok,
+    "limits": limits, "ir_cfg": ir_cfg,
+}
+
+
+def dump_blackbox_to_sd(reason):
+    global sd_dump_count
+    if not sd_ok:
+        return False
+    try:
+        safe_reason = "".join(c if c.isalnum() else "_" for c in reason)[:18]
+        fname = "/sd/failure_{}_{}.csv".format(safe_reason, time.ticks_ms() // 1000)
+        with open(fname, "w") as f:
+            f.write("t_sec,state,rpm,temp_c,vib_g,volt_v,curr_ma,pwm_pct,reason\n")
+            for row in blackbox_buffer:
+                f.write(row + "\n")
+        sd_dump_count += 1
+        return True
+    except Exception:
+        return False
+
+
+def start_motor():
+    global state, motor_running, active_pwm, strike_count, fault_reason, start_grace_ms
+    if state == "FAULT":
+        return
+    motor_running = True
+    state = "NORMAL"
+    strike_count = 0
+    fault_reason = "NONE"
+    active_pwm = target_pwm
+    start_grace_ms = time.ticks_add(time.ticks_ms(), 3500)
+    reset_ir_filter()
+    set_motor_pwm(active_pwm, kickstart=True)
+    set_rgb(0, 1, 0)
+    beep(70)
+
+
+def stop_motor():
+    global state, motor_running, active_pwm, strike_count, fault_reason
+    motor_running = False
+    active_pwm = 0
+    set_motor_pwm(0)
+    if state != "FAULT":
+        state = "STOPPED"
+        strike_count = 0
+        fault_reason = "NONE"
+        buzzer_off()
+        set_rgb(0, 0, 1)
+
+
+def reset_fault():
+    global state, motor_running, active_pwm, strike_count, fault_reason, fault_beep_toggle
+    state = "STOPPED"
+    motor_running = False
+    active_pwm = 0
+    strike_count = 0
+    fault_reason = "NONE"
+    fault_beep_toggle = False
+    set_motor_pwm(0)
+    buzzer_off()
+    set_rgb(0, 0, 1)
+    beep(60)
+
+
+def trigger_fault(reason):
+    global state, motor_running, active_pwm, fault_reason, fault_beep_toggle, last_fault_beep_ms
+    state = "FAULT"
+    motor_running = False
+    active_pwm = 0
+    fault_reason = reason
+    fault_beep_toggle = True
+    last_fault_beep_ms = time.ticks_ms()
+    set_motor_pwm(0)
+    set_rgb(1, 0, 0)
+    buzzer_on(512)
+    dump_blackbox_to_sd(reason)
+
+
+# ==============================================================================
+# 8. OLED DISPLAY
+# ==============================================================================
+def update_oled(t):
+    if oled is None:
+        return
+    try:
+        oled.fill(0)
+        hdr = "{} {}/3".format(t["state"], t["strikes"]) if t["state"] == "WARN" else t["state"]
+        oled.text("OG " + hdr[:13], 0, 0)
+        oled.hline(0, 10, 128, 1)
+        oled.text("RPM:{:5.0f} P:{:3d}%".format(t["rpm"], t["pwm"]), 0, 15)
+        oled.text("TMP:{:4.1f}C V:{:3.1f}V".format(t["temp"], t["volt"]), 0, 27)
+        oled.text("VIB:{:4.2f}g I:{:3.0f}mA".format(t["vib"], t["curr"]), 0, 39)
+        if t["state"] == "FAULT":
+            oled.text("FLT:" + t["reason"][:12], 0, 53)
+        else:
+            oled.text("SD:{} BUF:{:3d}s".format("OK" if sd_ok else "NO", t["buf"]), 0, 53)
+        oled.show()
+    except Exception:
+        pass
+
+
+# ==============================================================================
+# 9. COMMAND PARSER (UART SCADA, THONNY REPL & MOBILE HMI)
+#    Supports: START | STOP | RESET | ALARM | PWM:xx | LIM:K=V | IR:K=V
+# ==============================================================================
+def process_command(cmd_line):
+    global target_pwm, active_pwm
+    cmd = cmd_line.strip()
+    if not cmd:
+        return
+
+    upper = cmd.upper()
+    if upper == "START":
+        start_motor()
+    elif upper == "STOP":
+        stop_motor()
+    elif upper == "RESET":
+        reset_fault()
+    elif upper == "ALARM":
+        trigger_fault("TEST_ALARM")
+    elif upper.startswith("PWM:"):
         try:
-            raw = i2c.readfrom_mem(mpu_addr, 0x3B, 6)
-            ax, ay, az = struct.unpack(">hhh", raw)
-            xs.append(ax / 16384.0)
-            ys.append(ay / 16384.0)
-            zs.append(az / 16384.0)
+            val = max(0, min(100, int(float(cmd.split(":", 1)[1]))))
+            target_pwm = val
+            if motor_running and state != "FAULT":
+                active_pwm = target_pwm
+                set_motor_pwm(active_pwm, kickstart=False)
         except Exception:
             pass
-        step += 1
-        if step % 8 == 0:
-            check_web_client()
-        time.sleep_ms(5)
+    elif upper.startswith("LIM:"):
+        try:
+            pair = cmd.split(":", 1)[1]
+            k, v = pair.split("=", 1)
+            k = k.strip().upper()
+            if k in limits:
+                limits[k] = float(v.strip())
+        except Exception:
+            pass
+    elif upper.startswith("IR:"):
+        try:
+            pair = cmd.split(":", 1)[1]
+            k, v = pair.split("=", 1)
+            k = k.strip().upper()
+            if k == "DEBOUNCE":
+                ir_cfg["DEBOUNCE"] = max(1000, min(100000, int(float(v))))
+            elif k == "SCALE":
+                ir_cfg["SCALE"] = max(0.5, min(20.0, float(v)))
+            elif k == "ALPHA":
+                ir_cfg["ALPHA"] = max(0.05, min(1.0, float(v)))
+            elif k == "MEDIAN":
+                m = int(float(v))
+                ir_cfg["MEDIAN"] = m if m in (1, 3, 5, 7) else 5
+            elif k == "TIMEOUT":
+                ir_cfg["TIMEOUT"] = max(300, min(5000, int(float(v))))
+        except Exception:
+            pass
 
-    if len(xs) < 2:
-        return 0.0
 
-    raw_vib = (max(xs) - min(xs)) + (max(ys) - min(ys)) + (max(zs) - min(zs))
-    return round(raw_vib * VIB_GAIN, 3)
-
-def compute_fake_rpm(pwm_pct, vib_val, tick):
-    # Proportional to PWM (%) and Voltage slider so dragging PWM in scada.py
-    # smoothly moves the laptop RPM graph up and down across [RPM_MIN, RPM_MAX]:
-    # - At 85% PWM: sits safely at the midpoint (~262 RPM for 200-325 window)
-    # - At >=90% PWM: rises above RPM_MAX (triggers WARN_HI_RPM -> OVERRPM)
-    # - At <=80% PWM: drops below RPM_MIN (triggers WARN_LO_RPM -> UNDERRPM)
-    mid_rpm = (RPM_MIN + RPM_MAX) / 2.0
-    half_span = max(15.0, (RPM_MAX - RPM_MIN) / 2.0)
-    pwm_delta = pwm_pct - DEFAULT_PWM_PCT
-    target = mid_rpm + (pwm_delta / 5.0) * (half_span + 8.0)
-    jitter = ((tick + int(vib_val * 10)) % 5) - 2
-    return max(0, int(round(target + jitter)))
-
-# Startup LED check (R -> G -> B) + classic 2000 Hz boot chirp, resting on Blue (STOPPED)
-for color in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
-    set_rgb(*color)
-    time.sleep_ms(100)
-set_rgb(0, 0, 1)
-sound_boot()
+# ==============================================================================
+# 10. OFFLINE WI-FI AP & MOBILE HTML5 CANVAS HMI (192.168.4.1)
+# ==============================================================================
+MOBILE_HTML = """<!DOCTYPE html>
+<html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Omni-Guardian Mobile HMI</title>
+<style>
+body{margin:0;background:#070b14;color:#e2e8f0;font-family:system-ui,sans-serif;padding:12px}
+.hdr{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1e293b;padding-bottom:8px;margin-bottom:10px}
+.badge{padding:4px 10px;border-radius:12px;font-weight:700;font-size:12px;background:#1e293b}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.card{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:10px}
+.lbl{font-size:11px;color:#94a3b8;text-transform:uppercase}
+.val{font-size:22px;font-weight:700;font-family:monospace;margin-top:2px}
+canvas{width:100%;height:130px;background:#0b1120;border:1px solid #1e293b;border-radius:10px;margin-bottom:10px}
+.btns{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:10px}
+button{padding:11px 6px;border:none;border-radius:8px;font-weight:700;color:#fff;cursor:pointer;font-size:13px}
+.go{background:#059669}.st{background:#d97706}.rs{background:#e11d48}.tc{background:#1e293b;width:100%;color:#94a3b8;font-size:11px;padding:8px}
+</style></head><body>
+<div class="hdr"><div><b>OMNI-GUARDIAN</b><br><small style="color:#64748b">192.168.4.1</small></div>
+<div id="st" class="badge">STOPPED</div></div>
+<div class="grid">
+<div class="card"><div class="lbl">Optical RPM</div><div id="rpm" class="val" style="color:#00e5ff">0</div></div>
+<div class="card"><div class="lbl">MPU6050 Temp</div><div id="tmp" class="val" style="color:#fb923c">0.0 C</div></div>
+<div class="card"><div class="lbl">Vibration</div><div id="vib" class="val" style="color:#c084fc">0.00 g</div></div>
+<div class="card"><div class="lbl">Power Bus</div><div id="pwr" class="val" style="color:#34d399">0V / 0mA</div></div>
+</div>
+<canvas id="cv" width="360" height="130"></canvas>
+<div class="btns">
+<button class="go" onclick="cmd('START')">START</button>
+<button class="st" onclick="cmd('STOP')">STOP</button>
+<button class="rs" onclick="cmd('RESET')">RESET</button>
+</div>
+<button id="tbtn" class="tc" onclick="togTach()">Tach: IR</button>
+<script>
+let hist=[];const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+function cmd(c){fetch('/api/cmd?c='+c);}
+function togTach(){fetch('/api/tach').then(r=>r.json()).then(d=>{document.getElementById('tbtn').innerText=d.sim?'Tach: SIM':'Tach: IR';});}
+function draw(){
+ctx.clearRect(0,0,cv.width,cv.height);ctx.strokeStyle='#1e293b';
+for(let y=26;y<130;y+=26){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(360,y);ctx.stroke();}
+if(hist.length<2)return;ctx.strokeStyle='#00e5ff';ctx.lineWidth=2;ctx.beginPath();
+hist.forEach((v,i)=>{let x=i*(360/59),y=125-(Math.min(400,v)/400)*115;i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();
+}
+setInterval(()=>{fetch('/api/data').then(r=>r.json()).then(d=>{
+document.getElementById('rpm').innerText=d.rpm.toFixed(0);
+document.getElementById('tmp').innerText=d.temp.toFixed(1)+' C';
+document.getElementById('vib').innerText=d.vib.toFixed(2)+' g';
+document.getElementById('pwr').innerText=d.volt.toFixed(1)+'V / '+d.curr.toFixed(0)+'mA';
+let s=document.getElementById('st');s.innerText=d.state;
+s.style.background=d.state=='NORMAL'?'#059669':d.state=='FAULT'?'#e11d48':d.state=='WARN'?'#d97706':'#334155';
+document.getElementById('tbtn').innerText=d.tsim?'Tach: SIM':'Tach: IR';
+hist.push(d.rpm);if(hist.length>60)hist.shift();draw();
+}).catch(()=>{});},1000);
+</script></body></html>"""
 
 try:
-    while True:
-        sim_tick += 1
-        while poll.poll(0):
-            cmd = sys.stdin.readline().strip()
-            if cmd:
-                handle_command(cmd.upper())
+    ap = network.WLAN(network.AP_IF)
+    ap.active(True)
+    try:
+        ap.config(essid=AP_SSID, password=AP_PASS, authmode=network.AUTH_WPA_WPA2_PSK)
+    except Exception:
+        try:
+            ap.config(ssid=AP_SSID, key=AP_PASS)
+        except Exception:
+            pass
+except Exception:
+    pass
 
-        check_web_client()
+web_sock = None
+try:
+    web_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    web_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    web_sock.bind(("0.0.0.0", 80))
+    web_sock.listen(3)
+    web_sock.setblocking(False)
+except Exception:
+    web_sock = None
 
-        hw_voltage_v, current_ma = read_ina219()
 
-        if "volt" in sim_overrides:
-            voltage_v = round(sim_overrides["volt"], 2)
-            volt_delta = voltage_v - NOMINAL_VOLT_V
-            effective_pwm_pct = max(50, min(100, int(round(DEFAULT_PWM_PCT + volt_delta * VOLT_TO_PWM_K))))
-            active_volt_min = VOLT_MIN_V
+def serve_web_once():
+    global tach_sim_mode
+    if web_sock is None:
+        return
+    try:
+        conn, _ = web_sock.accept()
+        conn.settimeout(0.25)
+        req = conn.recv(512).decode("utf-8", "ignore")
+        first_line = req.split("\r\n", 1)[0]
+        if "GET /favicon.ico" in first_line:
+            conn.send(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        elif "GET /api/data" in first_line:
+            payload = {
+                "state": latest_telem["state"],
+                "rpm": latest_telem["rpm"],
+                "temp": latest_telem["temp"],
+                "vib": latest_telem["vib"],
+                "volt": latest_telem["volt"],
+                "curr": latest_telem["curr"],
+                "tsim": tach_sim_mode,
+            }
+            body = json.dumps(payload)
+            conn.send(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" + body.encode())
+        elif "GET /api/tach" in first_line:
+            tach_sim_mode = not tach_sim_mode
+            body = json.dumps({"sim": tach_sim_mode})
+            conn.send(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" + body.encode())
+        elif "GET /api/cmd?c=" in first_line:
+            c = first_line.split("c=", 1)[1].split(" ", 1)[0]
+            process_command(c)
+            conn.send(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nOK")
         else:
-            voltage_v = hw_voltage_v
-            effective_pwm_pct = base_pwm_pct
-            active_volt_min = HW_VOLT_MIN_V
+            conn.send(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n" + MOBILE_HTML.encode())
+        conn.close()
+    except OSError:
+        pass
+    except Exception:
+        pass
 
-        if fault_reason is not None or not motor_enabled:
-            set_motor(False, 0)
+
+# ==============================================================================
+# 11. MAIN LOOP (40 ms MPU sampling + 500 ms alarm pulse + 1 Hz telemetry)
+# ==============================================================================
+poll_stdin = select.poll()
+poll_stdin.register(sys.stdin, select.POLLIN)
+serial_buf = ""
+last_tick = time.ticks_ms()
+last_mpu_ms = last_tick
+boot_ms = last_tick
+
+set_rgb(0, 0, 1)  # Ready (STOPPED = Blue)
+
+while True:
+    # 1) Non-blocking UART / Thonny REPL command input
+    while poll_stdin.poll(0):
+        ch = sys.stdin.read(1)
+        if ch in ("\n", "\r"):
+            if serial_buf:
+                process_command(serial_buf)
+                serial_buf = ""
         else:
-            set_motor(True, effective_pwm_pct)
+            serial_buf += ch
+            if len(serial_buf) > 128:
+                serial_buf = ""
 
-        pulse_count = 0
-        vib_g = sample_vibration_1s()
-        temp_c = read_temp_c()
+    # 2) Non-blocking Wi-Fi HMI request handler
+    serve_web_once()
 
-        # Calculate real live IR RPM from microsecond revolution period
-        now_us = time.ticks_us()
-        if time.ticks_diff(now_us, last_pulse_us) > 650000:
-            live_ir_rpm = 0
-            rpm_filtered = 0.0
-        elif ir_period_us > 0:
-            inst_rpm = (60000000.0 / ir_period_us) / 3.25
-            rpm_filtered = (0.65 * inst_rpm) + (0.35 * rpm_filtered) if rpm_filtered > 0 else inst_rpm
-            live_ir_rpm = int(round(rpm_filtered))
+    now_ms = time.ticks_ms()
+
+    # 3) Continuous MPU6050 sampling every 40 ms (catches quick shakes/taps!)
+    if time.ticks_diff(now_ms, last_mpu_ms) >= 40:
+        last_mpu_ms = now_ms
+        sample_mpu_once()
+
+    # 4) Crisp 500 ms piezo alarm pulsing while FAULT is latched
+    if state == "FAULT" and time.ticks_diff(now_ms, last_fault_beep_ms) >= 500:
+        last_fault_beep_ms = now_ms
+        fault_beep_toggle = not fault_beep_toggle
+        if fault_beep_toggle:
+            buzzer_on(512)
+            set_rgb(1, 0, 0)
         else:
-            live_ir_rpm = 0
+            buzzer_off()
+            set_rgb(0, 0, 0)
 
-        # Select between Real IR Sensor ("real") and Mobile-Triggered Simulated RPM ("mock")
-        if fault_reason is not None or not motor_enabled or voltage_v < 3.0:
-            rpm = 0
-            rpm_filtered = 0.0
-        elif rpm_mode == "mock":
-            rpm = compute_fake_rpm(effective_pwm_pct, vib_g, sim_tick)
-        else:
-            rpm = live_ir_rpm
+    # 5) 1 Hz Telemetry & 3-Strike Safety Evaluation
+    if time.ticks_diff(now_ms, last_tick) >= 1000:
+        last_tick = now_ms
 
-        if "temp" in sim_overrides:
-            temp_c = round(sim_overrides["temp"], 2)
-        if "vib" in sim_overrides:
-            vib_g = round(sim_overrides["vib"], 3)
-        if "curr" in sim_overrides:
-            current_ma = round(sim_overrides["curr"], 1)
+        vib_g, temp_c = consume_mpu_window()
+        volt_v, curr_ma = read_ina219()
+        power_w = round((volt_v * curr_ma) / 1000.0, 2)
 
-        breach = None
-        if temp_c >= TEMP_MAX_C:
-            breach = ("TEMP", "OVERHEAT")
-        elif vib_g >= VIB_MAX_G:
-            breach = ("VIB", "VIB_FAULT")
-        elif voltage_v >= VOLT_MAX_V:
-            breach = ("HI_VOLT", "OVERVOLT")
-        elif motor_enabled and voltage_v <= active_volt_min:
-            breach = ("LO_VOLT", "UNDERVOLT")
-        elif rpm >= RPM_MAX:
-            breach = ("HI_RPM", "OVERRPM")
-        elif motor_enabled and fault_reason is None and spinup_grace == 0 and rpm <= RPM_MIN:
-            breach = ("LO_RPM", "UNDERRPM")
-        elif current_ma >= CURR_MAX_MA:
-            breach = ("CURR", "OVERCURR")
-
-        if motor_enabled and spinup_grace > 0:
-            spinup_grace -= 1
-
-        if fault_reason is not None:
-            set_motor(False, 0)
-            status = fault_reason
-            alarm_toggle = not alarm_toggle
-            sound_fault_step(alarm_toggle)
-            set_rgb(1 if alarm_toggle else 0, 0, 0)
-        elif not motor_enabled:
-            spike_count = 0
-            set_motor(False, 0)
-            buzzer.duty(0)
-            status = "STOPPED"
-            set_rgb(0, 0, 1)
-        elif breach is not None:
-            spike_count += 1
-            short_tag, full_fault = breach
-            if spike_count < STRIKES_TO_ABORT:
-                set_motor(True, effective_pwm_pct)
-                status = f"WARN_{short_tag} ({spike_count}/{STRIKES_TO_ABORT})"
-                set_rgb(1, 1, 0)
-                sound_warn()
+        if tach_sim_mode:
+            if motor_running and active_pwm > 15:
+                _sim_seed = (_sim_seed * 1103515245 + 12345) & 0x7FFF
+                jitter = ((_sim_seed % 90) - 45) / 10.0
+                rpm_val = round(max(0.0, (265.0 * (active_pwm / 85.0)) + jitter), 1)
             else:
-                fault_reason = full_fault
-                set_motor(False, 0)
-                status = fault_reason
-                alarm_toggle = True
-                sound_fault_step(alarm_toggle)
-                set_rgb(1, 0, 0)
-                dump_blackbox_to_sd(fault_reason)
+                rpm_val = 0.0
+            rpm_raw_val = rpm_val
         else:
-            spike_count = 0
-            set_motor(True, effective_pwm_pct)
-            buzzer.duty(0)
-            status = "NORMAL"
-            set_rgb(0, 1, 0)
+            rpm_val = round(compute_ir_rpm(), 1)
+            rpm_raw_val = round(rpm_raw_inst, 1)
 
-        latest_packet = {
+        # Evaluate safety limits (Temp/Vib/Curr/Volt even when STOPPED if enabled!)
+        if state != "FAULT" and (motor_running or MONITOR_WHEN_STOPPED):
+            violation = None
+            in_grace = motor_running and (time.ticks_diff(start_grace_ms, now_ms) > 0)
+
+            if mpu_ok and temp_c > limits["TEMP_MAX"]:
+                violation = "OVER_TEMP"
+            elif mpu_ok and vib_g > limits["VIB_MAX"]:
+                violation = "HIGH_VIB"
+            elif ina_ok and curr_ma > limits["CURR_MAX"]:
+                violation = "OVER_CURR"
+            elif ina_ok and volt_v > 0.5 and volt_v < limits["VOLT_MIN"]:
+                violation = "BROWNOUT"
+            elif motor_running and not in_grace:
+                if rpm_val < limits["RPM_MIN"]:
+                    violation = "UNDER_RPM"
+                elif rpm_val > limits["RPM_MAX"]:
+                    violation = "OVER_RPM"
+
+            if violation:
+                strike_count += 1
+                fault_reason = violation
+                if strike_count >= STRIKE_LIMIT:
+                    trigger_fault(violation)
+                else:
+                    state = "WARN"
+                    set_rgb(1, 1, 0)   # Yellow warning
+                    beep(110)          # Warning chirp
+            else:
+                strike_count = 0
+                fault_reason = "NONE"
+                if motor_running:
+                    state = "NORMAL"
+                    set_rgb(0, 1, 0)   # Green healthy
+                else:
+                    state = "STOPPED"
+                    set_rgb(0, 0, 1)   # Blue standby
+                buzzer_off()
+
+        uptime_s = time.ticks_diff(now_ms, boot_ms) // 1000
+
+        csv_row = "{},{},{},{},{},{},{},{},{}".format(
+            uptime_s, state, rpm_val, temp_c, vib_g, volt_v, curr_ma, active_pwm, fault_reason
+        )
+        blackbox_buffer.append(csv_row)
+        if len(blackbox_buffer) > BLACKBOX_LEN:
+            blackbox_buffer.pop(0)
+
+        latest_telem = {
+            "ts": uptime_s,
+            "state": state,
+            "strikes": strike_count,
+            "reason": fault_reason,
+            "rpm": rpm_val,
+            "rpm_raw": rpm_raw_val,
             "temp": temp_c,
-            "rpm": rpm,
             "vib": vib_g,
-            "voltage": voltage_v,
-            "current": current_ma,
-            "pwm": effective_pwm_pct,
-            "sd": sd_status,
-            "status": status,
-            "mode": rpm_mode,
-            "rmin": RPM_MIN,
-            "rmax": RPM_MAX,
-            "tmax": TEMP_MAX_C,
-            "vmax": VIB_MAX_G
+            "volt": volt_v,
+            "curr": curr_ma,
+            "power": power_w,
+            "pwm": active_pwm,
+            "sd": sd_ok,
+            "buf": len(blackbox_buffer),
+            "dumps": sd_dump_count,
+            "mpu": mpu_ok,
+            "ina": ina_ok,
+            "limits": limits,
+            "ir_cfg": ir_cfg,
         }
-        record_to_buffer(latest_packet)
 
-        if oled:
-            try:
-                oled.fill(0)
-                oled.text(f"WIFI:192.168.4.1", 0, 0)
-                oled.hline(0, 10, 128, 1)
-                oled.text(f"T:{temp_c:.1f}C {rpm}RPM", 0, 15)
-                oled.text(f"V:{voltage_v:.1f}V {current_ma:.0f}mA", 0, 29)
-                oled.text(f"Vib:{vib_g:.2f}g P:{effective_pwm_pct}%", 0, 42)
-                oled.text(f"{status}", 0, 54)
-                oled.show()
-            except Exception:
-                pass
+        try:
+            sys.stdout.write(json.dumps(latest_telem) + "\n")
+        except Exception:
+            pass
 
-        print(json.dumps(latest_packet))
+        update_oled(latest_telem)
+        gc.collect()
 
-finally:
-    set_motor(False, 0)
-    set_rgb(0, 0, 0)
-    buzzer.duty(0)
-    buzzer.deinit()
+    time.sleep_ms(5)
