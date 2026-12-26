@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 680" width="1100" height="680" role="img" aria-label="Omni-Guardian ESP32 Wiring Diagram">
+  <rect width="1100" height="680" rx="14" fill="#080d19"/>
+  <text x="550" y="42" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="24" font-weight="800" fill="#f8fafc">OMNI-GUARDIAN — ESP32 WIRING &amp; PIN MAP</text>
+  <text x="550" y="66" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#94a3b8">Low-Voltage DC Bench Rig  |  Tie Battery (-), L298N GND, and ESP32 GND Together</text>
+
+  <!-- Central ESP32 -->
+  <rect x="395" y="120" width="310" height="450" rx="14" fill="#111c30" stroke="#22d3ee" stroke-width="2.2"/>
+  <rect x="465" y="138" width="170" height="58" rx="8" fill="#1e293b" stroke="#475569"/>
+  <text x="550" y="164" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" font-weight="800" fill="#f8fafc">ESP32 DevKit V1</text>
+  <text x="550" y="184" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#22d3ee">MicroPython Edge Brain</text>
+
+  <!-- Left pin badges inside ESP32 -->
+  <g font-family="DejaVu Sans Mono, monospace" font-size="11" font-weight="700">
+    <rect x="410" y="220" width="118" height="28" rx="6" fill="#0f2537" stroke="#22d3ee"/>
+    <text x="469" y="238" text-anchor="middle" fill="#22d3ee">D21 SDA / D22 SCL</text>
+
+    <rect x="410" y="340" width="118" height="28" rx="6" fill="#1e1b4b" stroke="#a78bfa"/>
+    <text x="469" y="358" text-anchor="middle" fill="#c4b5fd">D32 (IR IRQ)</text>
+
+    <rect x="410" y="455" width="118" height="48" rx="6" fill="#052e16" stroke="#34d399"/>
+    <text x="469" y="474" text-anchor="middle" fill="#6ee7b7">SPI2: D18 SCK</text>
+    <text x="469" y="492" text-anchor="middle" fill="#6ee7b7">D23/D19/D5 CS</text>
+  </g>
+
+  <!-- Right pin badges inside ESP32 -->
+  <g font-family="DejaVu Sans Mono, monospace" font-size="11" font-weight="700">
+    <rect x="572" y="220" width="118" height="44" rx="6" fill="#3b1d0a" stroke="#fb923c"/>
+    <text x="631" y="238" text-anchor="middle" fill="#fdba74">D27 PWM (IN3)</text>
+    <text x="631" y="255" text-anchor="middle" fill="#fdba74">D14 DIR (IN4)</text>
+
+    <rect x="572" y="340" width="118" height="28" rx="6" fill="#3b0a18" stroke="#f43f5e"/>
+    <text x="631" y="358" text-anchor="middle" fill="#fda4af">D25 (Buzzer)</text>
+
+    <rect x="572" y="455" width="118" height="44" rx="6" fill="#2e2308" stroke="#f59e0b"/>
+    <text x="631" y="473" text-anchor="middle" fill="#fcd34d">D26 R / D33 G</text>
+    <text x="631" y="490" text-anchor="middle" fill="#fcd34d">D13 B (RGB LED)</text>
+  </g>
+
+  <!-- USB + Wi-Fi footer inside ESP32 -->
+  <rect x="425" y="520" width="250" height="34" rx="8" fill="#0b1324" stroke="#334155"/>
+  <text x="550" y="541" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#cbd5e1">USB UART 115200  |  AP 192.168.4.1</text>
+
+  <!-- LEFT SIDE MODULES -->
+  <!-- I2C Bus Group -->
+  <rect x="34" y="120" width="290" height="175" rx="12" fill="#0e1628" stroke="#22d3ee" stroke-width="1.5"/>
+  <text x="52" y="146" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="800" fill="#22d3ee">SHARED I2C BUS (100 kHz)</text>
+  <text x="52" y="172" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">1. MPU6050 (0x68)</text>
+  <text x="66" y="189" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#94a3b8">Vibration (±8g) + Die Temp (0x41/42)</text>
+  <text x="52" y="216" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">2. INA219 (0x40)</text>
+  <text x="66" y="233" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#94a3b8">Motor Voltage (V), Current (mA), Power</text>
+  <text x="52" y="260" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">3. SSD1306 OLED (0x3C)</text>
+  <text x="66" y="277" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#94a3b8">128×64 On-Device Status Display</text>
+  <line x1="324" y1="234" x2="410" y2="234" stroke="#22d3ee" stroke-width="2.5"/>
+
+  <!-- IR Speed Sensor -->
+  <rect x="34" y="318" width="290" height="90" rx="12" fill="#0e1628" stroke="#a78bfa" stroke-width="1.5"/>
+  <text x="52" y="346" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="800" fill="#c4b5fd">IR OPTICAL SPEED SENSOR</text>
+  <text x="52" y="368" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#cbd5e1">Reads 3-spoke rotor disc slots (200–325 RPM)</text>
+  <text x="52" y="388" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">OUT -&gt; D32 (Falling IRQ + PULL_UP)</text>
+  <line x1="324" y1="354" x2="410" y2="354" stroke="#a78bfa" stroke-width="2.5"/>
+
+  <!-- MicroSD -->
+  <rect x="34" y="432" width="290" height="106" rx="12" fill="#0e1628" stroke="#34d399" stroke-width="1.5"/>
+  <text x="52" y="460" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="800" fill="#6ee7b7">MICROSD CARD MODULE (SPI2)</text>
+  <text x="52" y="482" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#cbd5e1">Saves 180 s pre-failure black-box CSV</text>
+  <text x="52" y="502" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">SCK D18 | MOSI D23 | MISO D19 | CS D5</text>
+  <text x="52" y="520" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#6ee7b7">Format card as FAT32 -&gt; /sd/failure_*.csv</text>
+  <line x1="324" y1="479" x2="410" y2="479" stroke="#34d399" stroke-width="2.5"/>
+
+  <!-- RIGHT SIDE MODULES -->
+  <!-- L298N + Motor -->
+  <rect x="776" y="120" width="290" height="175" rx="12" fill="#0e1628" stroke="#fb923c" stroke-width="1.5"/>
+  <text x="794" y="146" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="800" fill="#fdba74">L298N DRIVER (CH. B) + MOTOR</text>
+  <text x="794" y="172" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#f8fafc">D27 -&gt; IN3 (PWM)   |   D14 -&gt; IN4 (DIR)</text>
+  <text x="794" y="194" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#fb923c">ENB Jumper: MUST STAY INSTALLED</text>
+  <text x="794" y="218" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#cbd5e1">Motor leads -&gt; OUT3 &amp; OUT4 screw terminals</text>
+  <text x="794" y="242" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#cbd5e1">Battery (+) -&gt; INA219 VIN+ -&gt; VIN- -&gt; L298N VCC</text>
+  <text x="794" y="266" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#94a3b8">Auto-drops PWM to 0% on 3-strike FAULT</text>
+  <line x1="690" y1="242" x2="776" y2="242" stroke="#fb923c" stroke-width="2.5"/>
+
+  <!-- Piezo Buzzer -->
+  <rect x="776" y="318" width="290" height="90" rx="12" fill="#0e1628" stroke="#f43f5e" stroke-width="1.5"/>
+  <text x="794" y="346" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="800" fill="#fda4af">PIEZO BUZZER (2000 Hz)</text>
+  <text x="794" y="368" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#cbd5e1">Short chirp on WARN 1/3 &amp; 2/3</text>
+  <text x="794" y="388" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#cbd5e1">Continuous pulsed alarm on FAULT latch</text>
+  <line x1="690" y1="354" x2="776" y2="354" stroke="#f43f5e" stroke-width="2.5"/>
+
+  <!-- RGB Status LED -->
+  <rect x="776" y="432" width="290" height="106" rx="12" fill="#0e1628" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="794" y="460" font-family="DejaVu Sans, Arial, sans-serif" font-size="14" font-weight="800" fill="#fcd34d">RGB STATUS LED</text>
+  <text x="794" y="482" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#cbd5e1">Blue = STOPPED   |   Green = NORMAL</text>
+  <text x="794" y="502" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#cbd5e1">Yellow = WARN    |   Pulsing Red = FAULT</text>
+  <text x="794" y="522" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#94a3b8">Use 220-330 ohm resistors on R/G/B pins</text>
+  <line x1="690" y1="477" x2="776" y2="477" stroke="#f59e0b" stroke-width="2.5"/>
+
+  <!-- Common Ground Footer Banner -->
+  <rect x="34" y="596" width="1032" height="54" rx="10" fill="#171124" stroke="#f43f5e" stroke-width="1.2"/>
+  <text x="550" y="619" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" font-weight="800" fill="#fda4af">SAFETY &amp; GROUND CHECK</text>
+  <text x="550" y="638" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#e2e8f0">1) Power off USB &amp; remove batteries before wiring.   2) Common GND MUST connect ESP32 + L298N + Battery (-).   3) Low-voltage DC only.</text>
+</svg>

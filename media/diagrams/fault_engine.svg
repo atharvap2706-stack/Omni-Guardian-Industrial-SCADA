@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 320" width="1100" height="320" role="img" aria-label="Omni-Guardian 3-Strike Fault State Machine">
+  <rect width="1100" height="320" rx="14" fill="#080d19"/>
+  <text x="550" y="40" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="22" font-weight="800" fill="#f8fafc">3-STRIKE CONFIRMATION FAULT ENGINE</text>
+  <text x="550" y="62" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#94a3b8">Ignores momentary bumps (1–2 s) while shutting down sustained danger (3 consecutive 1 Hz checks)</text>
+
+  <!-- State Boxes -->
+  <g font-family="DejaVu Sans, Arial, sans-serif">
+    <!-- STOPPED -->
+    <rect x="30" y="102" width="175" height="118" rx="12" fill="#0f1e36" stroke="#38bdf8" stroke-width="2"/>
+    <circle cx="54" cy="126" r="7" fill="#38bdf8"/>
+    <text x="70" y="131" font-size="14" font-weight="800" fill="#f8fafc">STOPPED</text>
+    <text x="46" y="156" font-size="11" fill="#cbd5e1">PWM: 0%</text>
+    <text x="46" y="174" font-size="11" fill="#cbd5e1">LED: Blue</text>
+    <text x="46" y="192" font-size="11" fill="#94a3b8">Idle safety active</text>
+
+    <!-- Arrow 1 -->
+    <line x1="205" y1="161" x2="243" y2="161" stroke="#64748b" stroke-width="2.5"/>
+    <polygon points="243,155 255,161 243,167" fill="#64748b"/>
+    <text x="229" y="148" text-anchor="middle" font-size="10" font-weight="700" fill="#94a3b8">START</text>
+
+    <!-- NORMAL -->
+    <rect x="255" y="102" width="175" height="118" rx="12" fill="#08281c" stroke="#34d399" stroke-width="2"/>
+    <circle cx="279" cy="126" r="7" fill="#34d399"/>
+    <text x="295" y="131" font-size="14" font-weight="800" fill="#f8fafc">NORMAL</text>
+    <text x="271" y="156" font-size="11" fill="#cbd5e1">PWM: 85% (cfg)</text>
+    <text x="271" y="174" font-size="11" fill="#cbd5e1">LED: Green</text>
+    <text x="271" y="192" font-size="11" fill="#94a3b8">3.5s spin-up grace</text>
+
+    <!-- Arrow 2 -->
+    <line x1="430" y1="161" x2="468" y2="161" stroke="#f59e0b" stroke-width="2.5"/>
+    <polygon points="468,155 480,161 468,167" fill="#f59e0b"/>
+    <text x="454" y="148" text-anchor="middle" font-size="10" font-weight="700" fill="#fbbf24">Strike 1</text>
+
+    <!-- WARN 1/3 -->
+    <rect x="480" y="102" width="175" height="118" rx="12" fill="#2c1d06" stroke="#f59e0b" stroke-width="2"/>
+    <circle cx="504" cy="126" r="7" fill="#f59e0b"/>
+    <text x="520" y="131" font-size="14" font-weight="800" fill="#f8fafc">WARN 1/3</text>
+    <text x="496" y="156" font-size="11" fill="#cbd5e1">PWM: Keeps running</text>
+    <text x="496" y="174" font-size="11" fill="#cbd5e1">LED: Yellow</text>
+    <text x="496" y="192" font-size="11" fill="#fcd34d">Buzzer: 80 ms chirp</text>
+
+    <!-- Arrow 3 -->
+    <line x1="655" y1="161" x2="693" y2="161" stroke="#fb923c" stroke-width="2.5"/>
+    <polygon points="693,155 705,161 693,167" fill="#fb923c"/>
+    <text x="679" y="148" text-anchor="middle" font-size="10" font-weight="700" fill="#fb923c">Strike 2</text>
+
+    <!-- WARN 2/3 -->
+    <rect x="705" y="102" width="175" height="118" rx="12" fill="#321606" stroke="#fb923c" stroke-width="2"/>
+    <circle cx="729" cy="126" r="7" fill="#fb923c"/>
+    <text x="745" y="131" font-size="14" font-weight="800" fill="#f8fafc">WARN 2/3</text>
+    <text x="721" y="156" font-size="11" fill="#cbd5e1">PWM: Keeps running</text>
+    <text x="721" y="174" font-size="11" fill="#cbd5e1">LED: Yellow</text>
+    <text x="721" y="192" font-size="11" fill="#fdba74">Buzzer: 120 ms chirp</text>
+
+    <!-- Arrow 4 -->
+    <line x1="880" y1="161" x2="913" y2="161" stroke="#f43f5e" stroke-width="2.5"/>
+    <polygon points="913,155 925,161 913,167" fill="#f43f5e"/>
+    <text x="902" y="148" text-anchor="middle" font-size="10" font-weight="700" fill="#fb7185">Strike 3</text>
+
+    <!-- FAULT -->
+    <rect x="925" y="102" width="145" height="118" rx="12" fill="#350b18" stroke="#f43f5e" stroke-width="2.2"/>
+    <circle cx="947" cy="126" r="7" fill="#f43f5e"/>
+    <text x="963" y="131" font-size="14" font-weight="800" fill="#f8fafc">FAULT</text>
+    <text x="940" y="156" font-size="11" fill="#fecdd3">PWM: 0% CUTOFF</text>
+    <text x="940" y="174" font-size="11" fill="#fecdd3">LED: Pulsing Red</text>
+    <text x="940" y="192" font-size="11" fill="#fda4af">Dumps SD CSV</text>
+  </g>
+
+  <!-- Recovery & Reset arcs -->
+  <path d="M567 220 L567 254 L342 254 L342 224" fill="none" stroke="#34d399" stroke-width="1.6" stroke-dasharray="5,4"/>
+  <polygon points="337,228 342,218 347,228" fill="#34d399"/>
+  <text x="455" y="248" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#6ee7b7">Clears back to NORMAL if reading recovers</text>
+
+  <path d="M998 220 L998 286 L117 286 L117 224" fill="none" stroke="#38bdf8" stroke-width="1.8"/>
+  <polygon points="112,228 117,218 122,228" fill="#38bdf8"/>
+  <text x="558" y="280" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" font-weight="700" fill="#7dd3fc">Send RESET command (after fixing root cause) to unlock FAULT -&gt; STOPPED</text>
+</svg>

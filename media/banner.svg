@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-label="Omni-Guardian by Team Mach-360">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#060a14"/>
+      <stop offset="100%" stop-color="#0e172a"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#1e293b"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="300" rx="16" fill="url(#bg)"/>
+  <rect width="1200" height="300" rx="16" fill="url(#dots)" opacity="0.7"/>
+  <rect x="16" y="16" width="1168" height="268" rx="12" fill="none" stroke="#1e3a5f" stroke-width="1.5"/>
+
+  <!-- Subtle telemetry wave motif on right -->
+  <path d="M760 190 Q810 140 860 175 T960 165 T1060 110 T1130 185" fill="none" stroke="#22d3ee" stroke-width="2.5" opacity="0.55"/>
+  <path d="M760 225 Q820 205 880 220 T1000 200 T1130 222" fill="none" stroke="#34d399" stroke-width="2" opacity="0.45"/>
+  <path d="M760 155 Q830 150 900 138 T1020 122 T1130 130" fill="none" stroke="#fb923c" stroke-width="2" opacity="0.45"/>
+  <line x1="760" y1="115" x2="1130" y2="115" stroke="#f43f5e" stroke-width="1.2" stroke-dasharray="6,6" opacity="0.55"/>
+
+  <!-- Eyebrow -->
+  <rect x="64" y="54" width="290" height="28" rx="14" fill="#0f2537" stroke="#22d3ee" stroke-width="1"/>
+  <text x="209" y="72" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="1.4" fill="#22d3ee">EDGE-AUTONOMOUS MOTOR SAFETY</text>
+
+  <!-- Title -->
+  <text x="64" y="148" font-family="DejaVu Sans, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="2" fill="#f8fafc">OMNI-GUARDIAN</text>
+
+  <!-- Subtitle -->
+  <text x="64" y="186" font-family="DejaVu Sans, Arial, sans-serif" font-size="19" fill="#94a3b8">Offline Predictive Protection, 3-Strike Auto Cutoff &amp; Dual SCADA HMIs</text>
+
+  <!-- Feature Pills -->
+  <g font-family="DejaVu Sans, Arial, sans-serif" font-size="12" font-weight="700">
+    <rect x="64" y="216" width="142" height="30" rx="8" fill="#111c30" stroke="#1e3a5f"/>
+    <text x="135" y="235" text-anchor="middle" fill="#e2e8f0">ESP32 MicroPython</text>
+
+    <rect x="218" y="216" width="146" height="30" rx="8" fill="#111c30" stroke="#1e3a5f"/>
+    <text x="291" y="235" text-anchor="middle" fill="#e2e8f0">180s SD Black-Box</text>
+
+    <rect x="376" y="216" width="176" height="30" rx="8" fill="#111c30" stroke="#1e3a5f"/>
+    <text x="464" y="235" text-anchor="middle" fill="#e2e8f0">Desktop + Phone SCADA</text>
+
+    <rect x="564" y="216" width="132" height="30" rx="8" fill="#111c30" stroke="#22d3ee"/>
+    <text x="630" y="235" text-anchor="middle" fill="#22d3ee">TEAM MACH-360</text>
+  </g>
+</svg>
